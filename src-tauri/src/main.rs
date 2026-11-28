@@ -21,7 +21,7 @@ use tauri_plugin_dialog::DialogExt;
 use walkdir::WalkDir;
 
 const AUDIO_EXT: &[&str] = &["mp3", "flac", "wav", "ogg", "oga", "opus", "m4a", "aac", "webm"];
-const META_V: u32 = 2;
+const META_V: u32 = 3;
 const REPO: &str = "LiuTao341/Pulse";
 const COVER_NAMES: &[&str] = &["cover", "folder", "front", "album", "albumart"];
 
@@ -57,6 +57,10 @@ struct Track {
     last_played: f64,
     /// ReplayGain 曲目增益（dB），用于响度均衡
     replay_gain: Option<f64>,
+    /// 艺术家名的简体形式（用于把繁简写法归为同一人）
+    artists_s: Vec<String>,
+    /// MusicBrainz 艺术家 ID（与 artists 一一对应时可精确合并）
+    mb_artist_ids: Vec<String>,
     /// 元数据版本：低于 META_V 的记录会在下次扫描时重新读取
     meta_v: u32,
 }
@@ -225,11 +229,13 @@ fn read_track(p: &str, folder: &str, size: u64, mtime: f64, prev: Option<&Track>
             t.year = tag.year();
             t.track_no = tag.track();
             t.disc_no = tag.disk();
+            t.mb_artist_ids = split_list(&tag.get_strings(&ItemKey::MusicBrainzArtistId).map(|s| s.to_string()).collect::<Vec<_>>());
             t.replay_gain = tag
                 .get_string(&ItemKey::ReplayGainTrackGain)
                 .and_then(|v| v.trim().trim_end_matches("dB").trim_end_matches("db").trim().parse::<f64>().ok());
         }
     }
+    t.artists_s = t.artists.iter().map(|a| fast2s::convert(a)).collect();
     t
 }
 
