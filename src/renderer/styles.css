@@ -382,3 +382,18 @@ body.no-mini #btn-mini { display: none; }
 .dialog .lead { color: var(--text-2); margin: -6px 0 16px; line-height: 1.6; }
 .sub-opts { margin: 4px 0 0 36px; padding-left: 14px; border-left: 2px solid var(--line); }
 .sub-opts.off { opacity: .45; pointer-events: none; }
+
+/* ============ 艺术家合并 ============ */
+.dup-tip { height: 26px; padding: 0 10px; border: 0; border-radius: 13px; background: rgba(255, 200, 90, .18); color: #ffd98a; font-size: 12px; cursor: pointer; }
+.dup-tip:hover { background: rgba(255, 200, 90, .28); }
+.hero .aka { color: var(--text-3); font-size: 13px; }
+.dialog.wide { width: 560px; max-height: 80vh; display: flex; flex-direction: column; }
+.pick-list { margin-top: 12px; max-height: 46vh; overflow-y: auto; }
+.dupe-list { max-height: 50vh; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
+.dupe-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 10px; border-radius: var(--radius-sm); }
+.dupe-row:hover { background: var(--hover); }
+.dupe-row .names { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.dupe-row .names .muted { font-size: 12px; color: var(--text-3); }
+.dupe-row .arrow { color: var(--text-3); margin: 0 4px; }
+.dupe-row .acts { display: flex; gap: 8px; flex: none; }
+.btn.sm { height: 30px; padding: 0 12px; font-size: 13px; }

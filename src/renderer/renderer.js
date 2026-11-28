@@ -76,8 +76,9 @@ const S = {
   ctx: { tracks: [] }, redraw: null, scanning: false,
 };
 
-const artistOf = (t) => t.artists.join(' / ');
-const albumArtistOf = (t) => t.albumArtist || t.artists[0] || '未知艺术家';
+const artistsOf = (t) => t._artists || t.artists;
+const artistOf = (t) => artistsOf(t).join(' / ');
+const albumArtistOf = (t) => (t.albumArtist ? displayArtist(t.albumArtist) : artistsOf(t)[0]) || '未知艺术家';
 const albumKey = (t) => albumArtistOf(t) + '\u0001' + t.album;
 const byAlbumOrder = (a, b) => (a.discNo || 0) - (b.discNo || 0) || (a.trackNo || 0) - (b.trackNo || 0) || collator.compare(a.title, b.title);
 const isBlack = (t) => S.blacklist.has(t.path);
@@ -93,6 +94,189 @@ function rebuild() {
   S.byId = new Map(S.tracks.map((t) => [t.id, t]));
   const on = new Set(S.folders.filter((f) => f.enabled).map((f) => f.path));
   S.lib = S.tracks.filter((t) => on.has(t.folder)).sort((a, b) => collator.compare(a.title, b.title));
+  buildArtists();
+}
+
+// ═════════════════════════ 艺术家归一与合并 ═════════════════════════
+// 第 1 层：规范化键 —— 忽略大小写 / 全半角 / 空格 / 标点，繁体按扫描时算好的简体形式
+// 第 2 层：MusicBrainz 艺术家 ID 相同的自动归为一人
+// 第 3 层：用户手动合并（settings.artistMerges：{ 来源键: 目标键 }），只影响 Pulse 的显示，不改文件
+const artistKey = (raw, simp) => {
+  const k = String(simp || raw).normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]/gu, '');
+  return k || String(raw).toLowerCase();
+};
+const A = { parent: new Map(), label: new Map(), display: new Map(), spellings: new Map(), keysOf: new Map(), counts: new Map() };
+function aFind(k) {
+  let r = k;
+  while (A.parent.has(r) && A.parent.get(r) !== r) r = A.parent.get(r);
+  return r;
+}
+function aUnion(from, to) {
+  const a = aFind(from), b = aFind(to);
+  if (a !== b) A.parent.set(a, b);
+}
+/** 任意写法 → 归并后的显示名 */
+function displayArtist(raw) {
+  const k = artistKey(raw);
+  return A.display.get(aFind(k)) || raw;
+}
+const rootOfDisplay = (name) => A.rootByDisplay && A.rootByDisplay.get(name);
+function buildArtists() {
+  Object.assign(A, { parent: new Map(), label: new Map(), display: new Map(), spellings: new Map(), keysOf: new Map(), counts: new Map() });
+  const rawCount = new Map(); // 键 → Map(写法 → 次数)
+  const mb = new Map();
+  for (const t of S.lib) {
+    t._keys = t.artists.map((raw, i) => {
+      const k = artistKey(raw, t.artistsS && t.artistsS[i]);
+      if (!A.parent.has(k)) A.parent.set(k, k);
+      const c = rawCount.get(k) || new Map();
+      c.set(raw, (c.get(raw) || 0) + 1);
+      rawCount.set(k, c);
+      const ids = t.mbArtistIds || [];
+      const id = ids.length === t.artists.length ? ids[i] : t.artists.length === 1 ? ids[0] : null;
+      if (id) { if (mb.has(id)) aUnion(k, mb.get(id)); else mb.set(id, k); }
+      return k;
+    });
+  }
+  const merges = S.settings.artistMerges || {};
+  for (const [from, to] of Object.entries(merges)) if (A.parent.has(from) && A.parent.has(to)) aUnion(from, to);
+  const targets = new Set(Object.values(merges));
+  // 每个键最常见的写法
+  for (const [k, c] of rawCount) A.label.set(k, [...c].sort((a, b) => b[1] - a[1])[0][0]);
+  // 每组的显示名：手动合并的目标优先，其次出现最多的写法
+  const groups = new Map();
+  for (const k of A.parent.keys()) { const r = aFind(k); if (!groups.has(r)) groups.set(r, []); groups.get(r).push(k); }
+  A.rootByDisplay = new Map();
+  for (const [r, keys] of groups) {
+    const pref = keys.filter((k) => targets.has(k));
+    const pool = pref.length ? pref : keys;
+    let best = null, bestN = -1;
+    const all = [];
+    for (const k of keys) for (const [raw, n] of rawCount.get(k) || []) {
+      all.push(raw);
+      if (pool.includes(k) && n > bestN) { best = raw; bestN = n; }
+    }
+    A.display.set(r, best);
+    A.spellings.set(best, [...new Set(all)]);
+    A.keysOf.set(best, keys);
+    A.rootByDisplay.set(best, r);
+  }
+  for (const t of S.lib) t._artists = [...new Set(t._keys.map((k) => A.display.get(aFind(k))))];
+}
+/** 疑似重复：名字互相包含，或只差一个字符；排除用户标记过“不是同一人”的组合 */
+function findDupes() {
+  const names = [...A.spellings.keys()];
+  const count = new Map();
+  for (const t of S.lib) for (const a of t._artists) count.set(a, (count.get(a) || 0) + 1);
+  const ignored = new Set(S.settings.artistNotSame || []);
+  // 用每组的全部规范化键比较（含繁转简后的形式），比较时取最相近的一对
+  const keyed = names.map((n) => ({ n, ks: A.keysOf.get(n) || [artistKey(n, null)], c: count.get(n) || 0 }));
+  const cjk = /[\u3400-\u9fff]/;
+  const out = [];
+  for (let i = 0; i < keyed.length; i++) {
+    for (let j = i + 1; j < keyed.length; j++) {
+      const a = keyed[i], b = keyed[j];
+      let hit = null;
+      for (const ka of a.ks) for (const kb of b.ks) {
+        if (hit) break;
+        const [s1, l1] = ka.length <= kb.length ? [ka, kb] : [kb, ka];
+        if (s1.length < (cjk.test(s1) ? 2 : 4)) continue;
+        if (l1.includes(s1) || (s1.length >= 4 && l1.length - s1.length <= 1 && lev1(s1, l1))) hit = [ka, kb];
+      }
+      if (!hit) continue;
+      const pair = [a.ks[0], b.ks[0]].sort().join('|');
+      if (ignored.has(pair)) continue;
+      const [big, small] = a.c >= b.c ? [a, b] : [b, a];
+      out.push({ to: big.n, from: small.n, toN: big.c, fromN: small.c, pair });
+    }
+  }
+  return out;
+}
+/** 编辑距离是否 ≤ 1 */
+function lev1(a, b) {
+  if (Math.abs(a.length - b.length) > 1) return false;
+  let i = 0, j = 0, diff = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) { i++; j++; continue; }
+    if (++diff > 1) return false;
+    if (a.length > b.length) i++; else if (b.length > a.length) j++; else { i++; j++; }
+  }
+  return diff + (a.length - i) + (b.length - j) <= 1;
+}
+function mergeArtists(fromName, toName) {
+  const from = rootOfDisplay(fromName), to = rootOfDisplay(toName);
+  if (!from || !to || from === to) return;
+  S.settings.artistMerges = { ...(S.settings.artistMerges || {}), [from]: to };
+  persist.settings();
+  rebuild();
+  if (S.sel.artist === fromName) S.sel.artist = toName;
+  toast(`已把「${fromName}」合并到「${toName}」`);
+}
+function unmergeKey(fromKey) {
+  const m = { ...(S.settings.artistMerges || {}) };
+  delete m[fromKey];
+  S.settings.artistMerges = m;
+  persist.settings();
+  rebuild();
+  toast('已撤销合并');
+}
+function ignoreDupe(pair) {
+  S.settings.artistNotSame = [...new Set([...(S.settings.artistNotSame || []), pair])];
+  persist.settings();
+}
+/** 选择要合并到的艺术家 */
+function pickArtist(title, exclude) {
+  return new Promise((resolve) => {
+    const names = [...A.spellings.keys()].filter((n) => n !== exclude).sort(collator.compare);
+    const m = $('#modal');
+    m.innerHTML = `<div class="dialog wide"><h3>${esc(title)}</h3>
+      <input id="pick-q" placeholder="输入名字筛选" spellcheck="false">
+      <div class="pick-list" id="pick-list"></div>
+      <div class="dlg-btns"><button class="btn ghost" data-x>取消</button></div></div>`;
+    m.classList.add('open');
+    const list = $('#pick-list'), q = $('#pick-q');
+    const draw = () => {
+      const k = artistKey(q.value || '', null);
+      const hits = names.filter((n) => !q.value || artistKey(n, null).includes(k) || n.toLowerCase().includes(q.value.toLowerCase())).slice(0, 200);
+      list.innerHTML = hits.map((n) => `<div class="li" data-n="${esc(n)}"><span>${esc(n)}</span></div>`).join('') || '<div class="hint">没有匹配的艺术家</div>';
+    };
+    const done = (v) => { m.classList.remove('open'); m.innerHTML = ''; document.removeEventListener('keydown', key, true); resolve(v); };
+    const key = (e) => { if (e.key === 'Escape') { e.stopPropagation(); done(null); } };
+    document.addEventListener('keydown', key, true);
+    q.oninput = draw;
+    m.onmousedown = (e) => { if (e.target === m) done(null); };
+    m.onclick = (e) => {
+      if (e.target.closest('[data-x]')) return done(null);
+      const li = e.target.closest('[data-n]');
+      if (li) done(li.dataset.n);
+    };
+    draw();
+    q.focus();
+  });
+}
+/** 疑似重复的确认面板 */
+function showDupes() {
+  const m = $('#modal');
+  const draw = () => {
+    const list = findDupes();
+    if (!list.length) { m.classList.remove('open'); m.innerHTML = ''; render(); return; }
+    m.innerHTML = `<div class="dialog wide"><h3>可能是同一位艺术家（${list.length} 组）</h3>
+      <p class="lead">合并只影响 Pulse 里的显示，不会修改音乐文件，之后可以在 设置 → 音乐库 里撤销。</p>
+      <div class="dupe-list">${list.map((d, i) => `
+        <div class="dupe-row"><div class="names"><b>${esc(d.from)}</b><span class="muted">${d.fromN} 首</span>
+          <span class="arrow">→</span><b>${esc(d.to)}</b><span class="muted">${d.toN} 首</span></div>
+          <div class="acts"><button class="btn ghost sm" data-no="${i}">不是同一人</button><button class="btn sm" data-yes="${i}">合并</button></div></div>`).join('')}</div>
+      <div class="dlg-btns"><button class="btn ghost" data-x>完成</button></div></div>`;
+    m.onclick = (e) => {
+      if (e.target.closest('[data-x]')) { m.classList.remove('open'); m.innerHTML = ''; render(); return; }
+      const y = e.target.closest('[data-yes]'), n = e.target.closest('[data-no]');
+      if (y) { const d = list[+y.dataset.yes]; mergeArtists(d.from, d.to); draw(); }
+      else if (n) { ignoreDupe(list[+n.dataset.no].pair); draw(); }
+    };
+  };
+  m.classList.add('open');
+  m.onmousedown = (e) => { if (e.target === m) { m.classList.remove('open'); m.innerHTML = ''; render(); } };
+  draw();
 }
 const persist = {
   settings: () => api.patch({ settings: S.settings }),
@@ -224,11 +408,14 @@ function albumsOf(tracks) {
 }
 function viewArtists() {
   if (!S.lib.length) return emptyView();
-  const g = groupBy(S.lib, (t) => t.artists);
+  const g = groupBy(S.lib, artistsOf);
   const keys = [...g.keys()].sort(collator.compare);
   if (!g.has(S.sel.artist)) S.sel.artist = keys[0];
+  const dupes = findDupes();
   $('#view').innerHTML = `<div class="split">
-    <section class="pane-left glass"><div class="pane-head">艺术家<span class="muted">${keys.length}</span></div><div class="pane-list" id="left"></div></section>
+    <section class="pane-left glass"><div class="pane-head"><span>艺术家<span class="muted">${keys.length}</span></span>
+      ${dupes.length ? `<button class="dup-tip" id="dup-tip" title="查看可能重复的艺术家">${dupes.length} 组可能重复</button>` : ''}</div>
+      <div class="pane-list" id="left"></div></section>
     <section class="pane-right"><div class="vlist" id="list"></div><div class="pane-foot" id="rfoot"></div></section></div>`;
   const left = $('#left');
   left.innerHTML = keys.map((k) => `<div class="li${k === S.sel.artist ? ' active' : ''}" data-k="${esc(k)}"><span>${esc(k)}</span><em>${g.get(k).length}</em></div>`).join('');
@@ -240,6 +427,25 @@ function viewArtists() {
     li.classList.add('active');
     showArtist(li.dataset.k, g.get(li.dataset.k));
   };
+  left.oncontextmenu = (e) => {
+    const li = e.target.closest('.li');
+    if (!li) return;
+    e.preventDefault();
+    const name = li.dataset.k, tracks = g.get(name);
+    const root = rootOfDisplay(name);
+    const merged = Object.entries(S.settings.artistMerges || {}).filter(([, to]) => aFind(to) === root);
+    showMenu(e.clientX, e.clientY, [
+      { label: '播放', action: () => playList(tracks, 0) },
+      { label: '随机播放', action: () => playList(tracks, 0, true) },
+      '-',
+      { label: '合并到其他艺术家…', action: async () => {
+        const to = await pickArtist(`把「${name}」合并到：`, name);
+        if (to) { mergeArtists(name, to); render(); }
+      } },
+      ...merged.map(([from]) => ({ label: `撤销合并：${A.label.get(from) || from}`, action: () => { unmergeKey(from); render(); } })),
+    ]);
+  };
+  if ($('#dup-tip')) $('#dup-tip').onclick = showDupes;
   centerIn(left, left.querySelector('.active'));
   showArtist(S.sel.artist, g.get(S.sel.artist));
 }
@@ -249,6 +455,7 @@ function showArtist(name, tracks) {
     <div class="hero"><div class="meta">
       <div class="kicker">艺术家</div><h1>${esc(name)}</h1>
       <div class="sub">${albums.length} 张专辑 · ${tracks.length} 首 · ${fmtTotal(sum(tracks, (t) => t.duration))}</div>
+      ${(A.spellings.get(name) || []).length > 1 ? `<div class="aka">也写作：${A.spellings.get(name).filter((x) => x !== name).map(esc).join('、')}</div>` : ''}
       <div class="rh-actions"><button class="btn" data-act="playall">${icon('play')}播放全部</button>
         <button class="btn ghost" data-act="shuffleall">${icon('shuffle')}随机播放</button></div></div></div>
     <div class="shelf-title"><span>专辑</span></div>
@@ -315,7 +522,7 @@ function viewAlbumDetail(a) {
 
 function viewSearch() {
   const q = S.search.toLowerCase();
-  const hits = S.lib.filter((t) => t.title.toLowerCase().includes(q) || artistOf(t).toLowerCase().includes(q) || t.album.toLowerCase().includes(q));
+  const hits = S.lib.filter((t) => t.title.toLowerCase().includes(q) || artistOf(t).toLowerCase().includes(q) || t.artists.join(' ').toLowerCase().includes(q) || t.album.toLowerCase().includes(q));
   single();
   showTracks(hits, { title: `搜索：${S.search}` });
   if (!hits.length) $('#list').innerHTML = `<div class="hint">没有找到与「${esc(S.search)}」相关的歌曲</div>`;
@@ -376,7 +583,15 @@ function viewSettings() {
         : '<div class="hint">尚未添加任何文件夹</div>'}</div>
       <div class="row-actions"><button class="btn" id="rescan">${icon('refresh')}立即刷新音乐库</button></div>
       <label class="opt"><input type="checkbox" id="opt-autoscan"${S.settings.autoScan !== false ? ' checked' : ''}>启动时自动刷新音乐库</label>
-      <div class="stats">共 ${S.tracks.length} 首歌曲 · ${fmtSize(sum(S.tracks, (t) => t.size))} · ${fmtTotal(sum(S.tracks, (t) => t.duration))}</div>`;
+      <div class="stats">共 ${S.tracks.length} 首歌曲 · ${fmtSize(sum(S.tracks, (t) => t.size))} · ${fmtTotal(sum(S.tracks, (t) => t.duration))}</div>
+      <h3>艺术家合并</h3>
+      <p class="muted small">大小写、全半角、空格标点和繁简体不同的写法会自动归为同一人；标签里有 MusicBrainz 艺术家 ID 的也会自动合并。<br>
+        其余情况（比如中英文名）在艺术家列表上右键 →「合并到其他艺术家…」。合并只影响 Pulse 的显示，不修改音乐文件。</p>
+      <div class="bl">${Object.entries(S.settings.artistMerges || {}).map(([from, to]) => `<div class="bl-row"><div><span class="t">${esc(A.label.get(from) || from)}</span>
+        <span class="muted"> → ${esc(A.display.get(aFind(to)) || A.label.get(to) || to)}</span></div><button class="link" data-unmerge="${esc(from)}">撤销</button></div>`).join('') || '<div class="hint">还没有手动合并过</div>'}</div>
+      <div class="row-actions" style="margin-top: 12px">
+        <button class="btn ghost" id="dup-open">查找可能重复的艺术家</button>
+        ${(S.settings.artistNotSame || []).length ? `<button class="link" id="dup-reset">重新提示已忽略的 ${(S.settings.artistNotSame || []).length} 组</button>` : ''}</div>`;
   } else if (tab === 'appearance') {
     html = `<h2>外观</h2><p class="muted">背景会跟随正在播放的封面变色；主题色用于正在播放的歌曲、计数和没有封面时的背景。</p>
       <h3>主题色</h3><div class="swatches">${ACCENTS.map((c) => `<button class="sw${c === S.settings.accent ? ' on' : ''}" data-c="${c}" style="background:${c}"></button>`).join('')}</div>`;
@@ -433,6 +648,9 @@ function viewSettings() {
     $('#add-folder').onclick = addFolders;
     $('#rescan').onclick = () => doScan();
     $('#opt-autoscan').onchange = (e) => { S.settings.autoScan = e.target.checked; persist.settings(); };
+    v.querySelectorAll('[data-unmerge]').forEach((b) => (b.onclick = () => { unmergeKey(b.dataset.unmerge); viewSettings(); }));
+    $('#dup-open').onclick = () => { if (findDupes().length) showDupes(); else toast('没有发现可能重复的艺术家'); };
+    if ($('#dup-reset')) $('#dup-reset').onclick = () => { S.settings.artistNotSame = []; persist.settings(); viewSettings(); };
     v.querySelectorAll('.folder-row input').forEach((cb) => (cb.onchange = async () => {
       S.folders = await api.toggleFolder(S.folders[+cb.dataset.i].path, cb.checked);
       rebuild();

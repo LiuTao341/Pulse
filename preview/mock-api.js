@@ -12,15 +12,18 @@
     ['Believer', 'Imagine Dragons', 'Evolve', 2017, 204], ['Numb', 'Linkin Park', 'Meteora', 2003, 187],
     ['Waiting for Love', 'Avicii', 'Stories', 2015, 230], ['Unstoppable', 'Sia', 'This Is Acting', 2016, 217],
     ['Teeth', '5 Seconds Of Summer', 'Calm', 2020, 204], ['Sunset Drive', 'Tokyo Music Walker', 'Sunset Drive', 2019, 238],
+    // 同一位艺术家的不同写法（测试艺术家归一 / 合并）
+    ['泡沫', 'g.e.m. 邓紫棋', 'Xposed', 2012, 258], ['喜欢你', '鄧紫棋', '喜欢你', 2014, 240, ['邓紫棋']],
+    ['晴天', 'Jay Chou', '叶惠美', 2003, 269], ['Radioactive', 'Imagine Dragon', 'Night Visions', 2012, 186],
   ];
   const genres = { 'G.E.M.邓紫棋': '华语流行', '周杰伦': '华语流行', '五月天': '摇滚', 'Linkin Park': '摇滚', 'Imagine Dragons': '摇滚', 'Avicii': '电子', 'Tokyo Music Walker': 'Lo-fi' };
-  const folderOf = (i) => (i < 14 ? 'D:\\文件\\音乐\\华语前后鼻音' : i < 19 ? 'D:\\文件\\音乐\\LoliPop' : 'D:\\文件\\音乐\\InMyBGM');
-  const tracks = raw.map(([title, artist, album, year, dur], i) => {
+  const folderOf = (i) => (i < 14 || i >= 20 ? 'D:\\文件\\音乐\\华语前后鼻音' : i < 19 ? 'D:\\文件\\音乐\\LoliPop' : 'D:\\文件\\音乐\\InMyBGM');
+  const tracks = raw.map(([title, artist, album, year, dur, artistsS], i) => {
     const folder = folderOf(i);
     const sub = i < 4 ? '\\邓紫棋' : '';
     const p = `${folder}${sub}\\${artist.replace(/;/g, ',')} - ${title}.flac`;
     return {
-      id: 't' + i, path: p, url: 'SILENT', folder, title, artists: artist.split(';'), album, albumArtist: '',
+      id: 't' + i, path: p, url: 'SILENT', folder, title, artists: artist.split(';'), artistsS, album, albumArtist: '',
       genres: [genres[artist.split(';')[0]] || '流行'], year, trackNo: 1, discNo: 1, duration: dur,
       size: 28e6 + i * 1.3e6, mtime: 0, addedAt: Date.now() - i * 864e5, playCount: (i * 7) % 13,
     };
