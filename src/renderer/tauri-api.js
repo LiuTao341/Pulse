@@ -40,7 +40,7 @@
       patch: (patch) => invoke('state_patch', { patch }),
 
       getCover: (path, size) => invoke('cover_get', { path, size: size || 300 }),
-      getLyrics: (path) => invoke('lyrics_get', { path }),
+      getLyrics: (path, id) => invoke('lyrics_get', { path, id }),
       showInFolder: (path) => invoke('show_in_folder', { path }),
       played: (id) => invoke('track_played', { id }),
       listened: (id, secs, ts) => invoke('listen_add', { id, secs, ts }),

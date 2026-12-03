@@ -2,9 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use base64::Engine as _;
-use lofty::config::WriteOptions;
 use lofty::picture::PictureType;
-use lofty::tag::Tag;
 use lofty::prelude::*;
 use lofty::tag::ItemKey;
 use serde::{Deserialize, Serialize};
@@ -453,9 +451,20 @@ async fn cover_get(app: AppHandle, path: String, size: u32) -> Result<Option<Str
     .map_err(|e| e.to_string())
 }
 
+/// 下载歌词的缓存目录：与数据文件同级的 lyrics/，不写入音乐文件夹
+fn lyrics_cache_dir(data_file: &Path) -> PathBuf {
+    data_file.parent().unwrap_or(Path::new(".")).join("lyrics")
+}
+
 #[tauri::command]
-async fn lyrics_get(path: String) -> Result<Option<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || load_lyrics(&path)).await.map_err(|e| e.to_string())
+async fn lyrics_get(state: tauri::State<'_, AppState>, path: String, id: String) -> Result<Option<String>, String> {
+    let cache = lyrics_cache_dir(&state.file).join(format!("{id}.lrc"));
+    tauri::async_runtime::spawn_blocking(move || {
+        // 歌曲自身的歌词（内嵌或同名 .lrc）优先，其次才是下载的缓存
+        load_lyrics(&path).or_else(|| fs::read(&cache).ok().map(|b| decode_text(&b)))
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -560,25 +569,13 @@ fn lrc_lookup(agent: &ureq::Agent, t: &Track) -> Option<String> {
         .find_map(lrc_pick)
 }
 
-/// 把歌词写进歌曲文件的标签（内嵌歌词），不改动音频数据
-fn embed_lyrics(path: &str, text: &str) -> Result<(), String> {
-    let p = Path::new(path);
-    let mut tf = lofty::read_from_path(p).map_err(|e| e.to_string())?;
-    if tf.primary_tag().is_none() {
-        let tt = tf.primary_tag_type();
-        tf.insert_tag(Tag::new(tt));
-    }
-    let tag = tf.primary_tag_mut().ok_or("无法写入标签")?;
-    tag.insert_text(ItemKey::Lyrics, text.to_string());
-    tf.save_to_path(p, WriteOptions::default()).map_err(|e| e.to_string())
-}
-
 #[tauri::command]
 async fn lyrics_fetch_missing(app: AppHandle, state: tauri::State<'_, AppState>, ids: Vec<String>) -> Result<Value, String> {
     let tracks: Vec<Track> = {
         let d = state.data.lock().unwrap();
         ids.iter().filter_map(|id| d.tracks.iter().find(|t| &t.id == id).cloned()).collect()
     };
+    let cache_dir = lyrics_cache_dir(&state.file);
     tauri::async_runtime::spawn_blocking(move || {
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(12))
@@ -587,10 +584,11 @@ async fn lyrics_fetch_missing(app: AppHandle, state: tauri::State<'_, AppState>,
         let total = tracks.len();
         let (mut found, mut missing, mut skipped, mut failed) = (0usize, 0usize, 0usize, 0usize);
         for (i, t) in tracks.iter().enumerate() {
-            if load_lyrics(&t.path).is_some() {
-                skipped += 1; // 已有内嵌歌词或同名 .lrc
+            let cached = cache_dir.join(format!("{}.lrc", t.id));
+            if load_lyrics(&t.path).is_some() || cached.exists() {
+                skipped += 1; // 已有内嵌歌词、同名 .lrc 或之前下载过
             } else if let Some(text) = lrc_lookup(&agent, t) {
-                match embed_lyrics(&t.path, &text) {
+                match fs::create_dir_all(&cache_dir).and_then(|_| fs::write(&cached, text)) {
                     Ok(_) => found += 1,
                     Err(_) => failed += 1,
                 }
