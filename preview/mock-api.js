@@ -102,6 +102,6 @@
     patch: async () => true,
     getCover: async (p, size) => fakeCover(tracks.find((t) => t.path === p)?.album || p, Math.min(size || 300, 400)),
     getLyrics: async () => lrc,
-    showInFolder() {}, played() {}, listened(id, secs, ts) { data.listens.push({ ts, id, secs }); }, exportPng: async () => false, on() {},
+    showInFolder() {}, played() {}, listened(id, secs, ts) { data.listens.push({ ts, id, secs }); }, exportPng: async () => false, fetchMissingLyrics: async (ids) => ({ total: ids.length, found: 0, missing: 0, skipped: ids.length, failed: 0 }), on() {},
   } });
 })();

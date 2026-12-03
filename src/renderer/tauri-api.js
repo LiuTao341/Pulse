@@ -45,6 +45,7 @@
       played: (id) => invoke('track_played', { id }),
       listened: (id, secs, ts) => invoke('listen_add', { id, secs, ts }),
       exportPng: (data) => invoke('export_png', { data }),
+      fetchMissingLyrics: (ids) => invoke('lyrics_fetch_missing', { ids }),
       setTrayTooltip: (text) => invoke('set_tray_tooltip', { text }),
       version: () => T.app.getVersion(),
       updateCheck: () => invoke('update_check'),
@@ -54,6 +55,7 @@
         if (ch === 'scan:progress') T.event.listen('scan-progress', (e) => fn(e.payload));
         else if (ch === 'tray') T.event.listen('tray-action', (e) => fn(e.payload));
         else if (ch === 'close') T.event.listen('close-requested', () => fn());
+        else if (ch === 'lyrics:progress') T.event.listen('lyrics-progress', (e) => fn(e.payload));
         else if (ch === 'update:progress') T.event.listen('update-progress', (e) => fn(e.payload));
         else if (ch === 'win:state') {
           const upd = async () => fn({ maximized: await win.isMaximized() });

@@ -583,6 +583,8 @@ function viewSettings() {
           <button class="icon-btn sm" data-rm="${i}" title="从音乐库移除">${icon('close')}</button></div>`).join('')
         : '<div class="hint">尚未添加任何文件夹</div>'}</div>
       <div class="row-actions"><button class="btn" id="rescan">${icon('refresh')}立即刷新音乐库</button></div>
+      <div class="row-actions"><button class="btn" id="lyr-fetch">${icon('refresh')}为缺少歌词的歌曲下载歌词</button><span class="muted small" id="lyr-status"></span></div>
+      <p class="muted small">从 LRCLIB 查找歌词，找到的歌词会写进歌曲文件的标签（会修改音乐文件）。已有歌词（内嵌或同名 .lrc）的歌曲跳过。</p>
       <label class="opt"><input type="checkbox" id="opt-autoscan"${S.settings.autoScan !== false ? ' checked' : ''}>启动时自动刷新音乐库</label>
       <div class="stats">共 ${S.tracks.length} 首歌曲 · ${fmtSize(sum(S.tracks, (t) => t.size))} · ${fmtTotal(sum(S.tracks, (t) => t.duration))}</div>
       <h3>艺术家合并</h3>
@@ -648,6 +650,7 @@ function viewSettings() {
   if (tab === 'library') {
     $('#add-folder').onclick = addFolders;
     $('#rescan').onclick = () => doScan();
+    $('#lyr-fetch').onclick = fetchLyricsMissing;
     $('#opt-autoscan').onchange = (e) => { S.settings.autoScan = e.target.checked; persist.settings(); };
     v.querySelectorAll('[data-unmerge]').forEach((b) => (b.onclick = () => { unmergeKey(b.dataset.unmerge); viewSettings(); }));
     $('#dup-open').onclick = () => { if (findDupes().length) showDupes(); else toast('没有发现可能重复的艺术家'); };
@@ -1521,6 +1524,44 @@ function openReport() {
     if (ok) toast('已保存听歌报告');
   };
 }
+
+// ═════════════════════════ 自动下载歌词 ═════════════════════════
+function confirmBox(title, html, okText) {
+  return new Promise((resolve) => {
+    const m = $('#modal');
+    m.innerHTML = `<div class="dialog"><h3>${esc(title)}</h3><div class="dlg-text">${html}</div>
+      <div class="dlg-btns"><button class="btn ghost" data-no>取消</button><button class="btn" data-yes>${esc(okText)}</button></div></div>`;
+    m.classList.add('open');
+    const done = (v) => { m.classList.remove('open'); m.innerHTML = ''; resolve(v); };
+    m.querySelector('[data-yes]').onclick = () => done(true);
+    m.querySelector('[data-no]').onclick = () => done(false);
+  });
+}
+async function fetchLyricsMissing() {
+  const ids = S.lib.map((t) => t.id);
+  if (!ids.length) { toast('音乐库为空'); return; }
+  const ok = await confirmBox('自动下载歌词',
+    `将为 <b>${ids.length}</b> 首歌曲查找歌词（已有歌词的会跳过）。<br>找到的歌词会<b>直接写入歌曲文件的标签</b>，也就是会修改音乐文件本身。<br>数据来自 LRCLIB（lrclib.net），需要联网；每首约需 0.3 秒，曲库大时可能要几十分钟。`,
+    '开始下载');
+  if (!ok) return;
+  const btn = $('#lyr-fetch');
+  btn.disabled = true;
+  $('#lyr-status').textContent = '准备中…';
+  try {
+    const r = await api.fetchMissingLyrics(ids);
+    const msg = `完成：新增 ${r.found} 首，未找到 ${r.missing} 首，已有 ${r.skipped} 首${r.failed ? `，写入失败 ${r.failed} 首` : ''}`;
+    if ($('#lyr-status')) $('#lyr-status').textContent = msg;
+    toast('歌词下载完成');
+  } catch (e) {
+    if ($('#lyr-status')) $('#lyr-status').textContent = '出错：' + e;
+  } finally {
+    btn.disabled = false;
+  }
+}
+api.on('lyrics:progress', (p) => {
+  const st = $('#lyr-status');
+  if (st) st.textContent = `处理中 ${p.done}/${p.total}：新增 ${p.found}，未找到 ${p.missing}`;
+});
 
 function renderQueue() {
   const panel = $('#queue');
