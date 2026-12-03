@@ -43,6 +43,8 @@
       getLyrics: (path) => invoke('lyrics_get', { path }),
       showInFolder: (path) => invoke('show_in_folder', { path }),
       played: (id) => invoke('track_played', { id }),
+      listened: (id, secs, ts) => invoke('listen_add', { id, secs, ts }),
+      exportPng: (data) => invoke('export_png', { data }),
       setTrayTooltip: (text) => invoke('set_tray_tooltip', { text }),
       version: () => T.app.getVersion(),
       updateCheck: () => invoke('update_check'),

@@ -71,7 +71,7 @@ const icon = (n, cls = '') =>
 
 // ═════════════════════════ 状态 ═════════════════════════
 const S = {
-  folders: [], tracks: [], lib: [], byId: new Map(), blacklist: new Map(), settings: {},
+  folders: [], tracks: [], lib: [], byId: new Map(), blacklist: new Map(), settings: {}, listens: [],
   view: 'artists', prevView: 'artists', settingsTab: 'library', sel: {}, search: '',
   ctx: { tracks: [] }, redraw: null, scanning: false,
 };
@@ -88,6 +88,7 @@ function applyData(d) {
   S.tracks = d.tracks || [];
   S.blacklist = new Map((d.blacklist || []).map((b) => [b.path, b]));
   S.settings = d.settings || {};
+  S.listens = d.listens || [];
   rebuild();
 }
 function rebuild() {
@@ -909,6 +910,7 @@ function setCurrent(i, t, counted) {
   P.pos = i;
   P.current = t;
   if (counted) { api.played(t.id); t.playCount = (t.playCount || 0) + 1; }
+  startListen(t.id);
   updateNowPlaying(t);
   updatePlayState();
   renderQueue();
@@ -1300,17 +1302,60 @@ function parseLrc(text) {
   }
   return out.sort((a, b) => a.t - b.t);
 }
+let LYR_TEXT = [];
 async function loadLyrics(t) {
   LRC = [];
   lrcIdx = -1;
+  LYR_TEXT = [];
   const box = $('#lyrics');
   box.innerHTML = '<div class="lrc-empty">暂无歌词（将同名 .lrc 文件放在歌曲旁即可显示）</div>';
   const txt = await api.getLyrics(t.path).catch(() => null);
   if (P.current !== t || !txt) return;
   LRC = parseLrc(txt);
-  box.innerHTML = LRC.length
-    ? LRC.map((l, i) => `<p data-i="${i}">${esc(l.txt) || '&nbsp;'}</p>`).join('')
-    : txt.split(/\r?\n/).map((l) => `<p>${esc(l) || '&nbsp;'}</p>`).join('');
+  LYR_TEXT = LRC.length ? LRC.map((l) => l.txt) : txt.split(/\r?\n/);
+  await renderLyrics(t);
+}
+const romajiOn = () => (S.settings.romaji || 'auto') === 'auto';
+function updateRomajiBtn() {
+  $('#lrc-romaji').textContent = '注音：' + (romajiOn() ? '开' : '关');
+}
+async function renderLyrics(t) {
+  const box = $('#lyrics');
+  if (!LYR_TEXT.length) return;
+  const romans = romajiOn() ? await romanizeLines(LYR_TEXT) : null;
+  if (P.current !== t) return;
+  box.innerHTML = LYR_TEXT.map((txt, i) => {
+    const r = romans && romans[i] ? `<small class="rm">${esc(romans[i])}</small>` : '';
+    const attr = LRC.length ? ` data-i="${i}"` : '';
+    return `<p${attr}>${esc(txt) || '&nbsp;'}${r}</p>`;
+  }).join('');
+}
+// 粤语：含较多粤语专用字（嘅、咗、冇……）时按词标粤拼；日语：含假名时标罗马音（汉字保留原样）
+const CANTO_RE = /[嘅咗哋喺咁嘢冇佢啲唔乜嚟㗎咩嗰畀俾揾嗮]/g;
+let JYP = null;
+async function romanizeLines(lines) {
+  const all = lines.join('\n');
+  const kana = /[぀-ヿ]/.test(all);
+  const canto = !kana && (all.match(CANTO_RE) || []).length >= 2;
+  if (kana) {
+    if (!window.wanakana) return null;
+    return lines.map((l) => {
+      if (!/[぀-ヿ]/.test(l)) return '';
+      // 汉字没有读音数据，用省略号占位，只注假名部分
+      return window.wanakana.toRomaji(l.replace(/[一-龯々〆ヵヶ]+/g, '…'));
+    });
+  }
+  if (!canto) return null;
+  if (!JYP) {
+    try { JYP = await import('./vendor/to-jyutping.mjs'); } catch (e) { console.warn('[pulse] 粤拼词典加载失败', e); return null; }
+  }
+  return lines.map((l) => {
+    if (!/[一-鿿]/.test(l)) return '';
+    return JYP.getJyutpingList(l)
+      .filter(([c, j]) => j || /[A-Za-z0-9]/.test(c))
+      .map(([c, j]) => j || c)
+      .join(' ');
+  });
 }
 function syncLyrics(time) {
   if (!LRC.length) return;
@@ -1324,6 +1369,157 @@ function syncLyrics(time) {
   if (!p) return;
   p.classList.add('on');
   if ($('#npo').classList.contains('open')) centerIn(box, p, true);
+}
+
+// ═════════════════════════ 收听时长（年度报告） ═════════════════════════
+// 只统计真正在播放的秒数：拖动进度、暂停、切歌都不计入；每 60 秒或切歌时写一次
+const LS = { id: null, acc: 0, last: -1 };
+function startListen(id) {
+  flushListen();
+  LS.id = id;
+  LS.last = -1; // 等下一次 timeupdate 再同步起点，避免把切换瞬间的时间差算进去
+}
+function listenTick() {
+  if (!LS.id || audio.paused) return;
+  const now = audio.currentTime;
+  if (LS.last < 0) { LS.last = now; return; }
+  const dt = now - LS.last;
+  LS.last = now;
+  if (dt > 0 && dt < 2) LS.acc += dt;
+  if (LS.acc >= 60) flushListen();
+}
+function flushListen() {
+  if (LS.id && LS.acc >= 1) {
+    const ts = Date.now();
+    api.listened(LS.id, LS.acc, ts);
+    S.listens.push({ ts, id: LS.id, secs: LS.acc });
+  }
+  LS.acc = 0;
+}
+
+// ═════════════════════════ 年度听歌报告 ═════════════════════════
+const PARTS = [['深夜', 0, 6], ['早晨', 6, 12], ['下午', 12, 18], ['晚上', 18, 24]];
+const partOf = (h) => PARTS.find(([, a, b]) => h >= a && h < b)[0];
+const fmtDur = (sec) => {
+  const h = Math.floor(sec / 3600), m = Math.round((sec % 3600) / 60);
+  return h ? `${h} 小时 ${m} 分` : `${m} 分钟`;
+};
+const topN = (m, n) => [...m.entries()].sort((a, b) => b[1] - a[1]).slice(0, n);
+function reportFor(year) {
+  const R = { year, total: 0, songs: new Map(), artists: new Map(), hours: Array(24).fill(0), parts: {}, days: new Set() };
+  for (const l of S.listens) {
+    const d = new Date(l.ts);
+    if (d.getFullYear() !== year) continue;
+    R.total += l.secs;
+    R.hours[d.getHours()] += l.secs;
+    const p = partOf(d.getHours());
+    R.parts[p] = (R.parts[p] || 0) + l.secs;
+    R.days.add(Math.floor(Date.UTC(year, d.getMonth(), d.getDate()) / 864e5));
+    R.songs.set(l.id, (R.songs.get(l.id) || 0) + l.secs);
+    const t = S.byId.get(l.id);
+    if (t) {
+      const a = displayArtist(artistsOf(t)[0] || '未知艺术家');
+      R.artists.set(a, (R.artists.get(a) || 0) + l.secs);
+    }
+  }
+  // 最长连续听歌天数
+  const days = [...R.days].sort((a, b) => a - b);
+  let best = 0, run = 0, prev = null;
+  for (const d of days) { run = prev !== null && d === prev + 1 ? run + 1 : 1; best = Math.max(best, run); prev = d; }
+  R.streak = best;
+  R.topArtists = topN(R.artists, 5);
+  R.topSongs = topN(R.songs, 5).map(([id, s]) => [S.byId.get(id), s]).filter(([t]) => t);
+  R.peakHour = R.total ? R.hours.indexOf(Math.max(...R.hours)) : null;
+  R.peakPart = R.total ? Object.entries(R.parts).sort((a, b) => b[1] - a[1])[0][0] : null;
+  return R;
+}
+function drawCard(R) {
+  const c = document.createElement('canvas');
+  c.width = 1080; c.height = 1350;
+  const g = c.getContext('2d');
+  const F = '"Microsoft YaHei","PingFang SC","Noto Sans CJK SC","Helvetica Neue",sans-serif';
+  const bg = g.createLinearGradient(0, 0, 1080, 1350);
+  bg.addColorStop(0, '#ff5a3c'); bg.addColorStop(0.5, '#3a1226'); bg.addColorStop(1, '#0d0b10');
+  g.fillStyle = bg; g.fillRect(0, 0, 1080, 1350);
+  g.fillStyle = '#fff'; g.textBaseline = 'top';
+  g.font = `600 44px ${F}`; g.fillText(`PULSE · ${R.year} 听歌报告`, 80, 80);
+  g.font = `800 230px ${F}`; g.fillText((R.total / 3600).toFixed(1), 72, 170);
+  g.font = `400 46px ${F}`; g.fillText('小时的音乐陪伴', 84, 420);
+  const stats = [[R.songs.size, '首歌听过'], [R.artists.size, '位艺术家'], [R.days.size, '天听了音乐'], [R.streak, '天连续听歌']];
+  stats.forEach(([v, l], i) => {
+    const x = 80 + (i % 2) * 480, y = 520 + Math.floor(i / 2) * 150;
+    g.font = `800 80px ${F}`; g.fillText(String(v), x, y);
+    g.font = `400 28px ${F}`; g.globalAlpha = 0.8; g.fillText(l, x, y + 96); g.globalAlpha = 1;
+  });
+  g.font = `600 40px ${F}`; g.fillText('最爱的艺术家', 80, 860);
+  const maxS = R.topArtists[0] ? R.topArtists[0][1] : 1;
+  R.topArtists.forEach(([name, s], i) => {
+    const y = 920 + i * 52;
+    g.font = `400 32px ${F}`; g.fillText(`${i + 1}. ${name}`, 80, y, 410);
+    g.fillStyle = 'rgba(255,255,255,.18)'; g.fillRect(520, y + 12, 260, 16);
+    g.fillStyle = '#fff'; g.fillRect(520, y + 12, Math.max(6, 260 * (s / maxS)), 16);
+    g.textAlign = 'right'; g.font = `400 24px ${F}`; g.fillText(fmtDur(s), 1000, y + 4); g.textAlign = 'left';
+  });
+  const top = R.topSongs[0];
+  g.font = `600 40px ${F}`; g.fillText('年度单曲', 80, 1190);
+  g.font = `400 32px ${F}`;
+  g.fillText(top ? `${top[0].title} — ${artistOf(top[0])}`.slice(0, 40) : '—', 80, 1246, 920);
+  const peak = R.peakHour === null ? '' : `最常在${R.peakPart}听歌，${R.peakHour} 点最活跃`;
+  g.font = `400 26px ${F}`; g.globalAlpha = 0.8; g.fillText(peak, 80, 1302, 760);
+  g.globalAlpha = 1; g.textAlign = 'right'; g.font = `400 24px ${F}`; g.globalAlpha = 0.6;
+  g.fillText('github.com/LiuTao341/Pulse', 1000, 1302); g.globalAlpha = 1; g.textAlign = 'left';
+  return c;
+}
+let REP_CANVAS = null;
+function renderReport(year) {
+  const R = reportFor(year);
+  const tile = (k, v) => `<div class="rep-tile"><span>${k}</span><b>${v}</b></div>`;
+  const body = R.total
+    ? `<div class="rep-grid">
+        ${tile('总收听时长', fmtDur(R.total))}
+        ${tile('听过的歌', R.songs.size + ' 首')}
+        ${tile('艺术家', R.artists.size + ' 位')}
+        ${tile('连续听歌', R.streak + ' 天')}
+        ${tile('最爱艺术家', R.topArtists[0] ? esc(R.topArtists[0][0]) : '—')}
+        ${tile('最爱歌曲', R.topSongs[0] ? esc(R.topSongs[0][0].title) : '—')}
+        ${tile('听歌时段', R.peakPart)}
+        ${tile('最活跃时刻', R.peakHour + ' 点')}
+      </div>
+      <p class="rep-note">${year === new Date().getFullYear() ? '截至今天的数据，年底之前还会增加。' : ''}统计只记录 Pulse 内的播放，不含外部播放器。</p>
+      <div class="rep-card" id="rep-card"></div>`
+    : `<p class="rep-note">${year} 年还没有听歌记录。多听一会儿，再回来看看吧。</p>`;
+  $('#rep-body').innerHTML = body;
+  if (R.total) {
+    REP_CANVAS = drawCard(R);
+    $('#rep-card').appendChild(REP_CANVAS);
+  } else {
+    REP_CANVAS = null;
+  }
+}
+function openReport() {
+  const years = [...new Set(S.listens.map((l) => new Date(l.ts).getFullYear()))].sort((a, b) => b - a);
+  const cur = new Date().getFullYear();
+  const list = years.length ? years : [cur];
+  const box = $('#report');
+  box.innerHTML = `<div class="rep-box">
+    <div class="rep-head"><h3>听歌报告</h3>
+      <select id="rep-year">${list.map((y) => `<option value="${y}">${y} 年</option>`).join('')}</select>
+      <button id="rep-save" data-x>保存图片</button>
+      <button id="rep-close" aria-label="关闭">关闭</button></div>
+    <div id="rep-body"></div></div>`;
+  box.classList.add('open');
+  const yearSel = $('#rep-year');
+  yearSel.value = String(list[0]);
+  renderReport(+yearSel.value);
+  yearSel.onchange = () => renderReport(+yearSel.value);
+  $('#rep-close').onclick = () => box.classList.remove('open');
+  box.onclick = (e) => { if (e.target === box) box.classList.remove('open'); };
+  $('#rep-save').onclick = async () => {
+    if (!REP_CANVAS) return;
+    const b64 = REP_CANVAS.toDataURL('image/png').split(',')[1];
+    const ok = await api.exportPng(b64).catch((e) => { toast('保存失败：' + e); return false; });
+    if (ok) toast('已保存听歌报告');
+  };
 }
 
 function renderQueue() {
@@ -1431,6 +1627,14 @@ function bind() {
   $('#np-open').onclick = () => !S.mini && P.current && $('#npo').classList.toggle('open');
   $('#btn-soft').onclick = () => setSoft({ on: !softCfg().on });
   $('#btn-mini').onclick = () => setMini(true);
+  $('#btn-report').onclick = openReport;
+  updateRomajiBtn();
+  $('#lrc-romaji').onclick = async () => {
+    S.settings.romaji = romajiOn() ? 'off' : 'auto';
+    persist.settings();
+    updateRomajiBtn();
+    if (P.current) await renderLyrics(P.current);
+  };
   $('#btn-expand').onclick = () => setMini(false);
   api.on('close', askClose);
   $('#npo-close').onclick = () => $('#npo').classList.remove('open');
@@ -1451,6 +1655,7 @@ function bind() {
   // audio 事件（两个 deck 都监听，只处理当前 deck 的）
   const on = (type, fn) => decks.forEach((d) => d.addEventListener(type, (e) => { if (e.target === audio) fn(e); }));
   on('timeupdate', () => {
+    listenTick();
     const d = audio.duration || (P.current && P.current.duration) || 0;
     if (!seeking) setFill(d ? audio.currentTime / d : 0);
     $('#time').innerHTML = `<b>${fmtTime(audio.currentTime)}</b> / ${fmtTime(d)}`;
@@ -1460,8 +1665,9 @@ function bind() {
     if (P.current && !P.current.duration) P.current.duration = audio.duration;
   });
   on('play', updatePlayState);
-  on('pause', updatePlayState);
-  on('ended', () => next(true));
+  on('pause', () => { flushListen(); LS.last = -1; updatePlayState(); });
+  on('ended', () => { flushListen(); next(true); });
+  window.addEventListener('pagehide', flushListen);
   let errors = 0;
   on('playing', () => (errors = 0));
   on('error', () => {

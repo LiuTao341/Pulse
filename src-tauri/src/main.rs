@@ -65,6 +65,15 @@ struct Track {
     meta_v: u32,
 }
 
+/// 一次收听记录：某首歌在 ts 时刻起累计听了 secs 秒（年度报告用）
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
+struct Listen {
+    ts: f64,
+    id: String,
+    secs: f64,
+}
+
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 struct Data {
@@ -73,6 +82,7 @@ struct Data {
     blacklist: Value,
     playlists: Value,
     settings: Value,
+    listens: Vec<Listen>,
 }
 
 struct AppState {
@@ -470,6 +480,33 @@ fn track_played(state: tauri::State<'_, AppState>, id: String) {
 }
 
 #[tauri::command]
+fn listen_add(state: tauri::State<'_, AppState>, id: String, secs: f64, ts: f64) {
+    // 忽略异常值（拖动进度、时钟跳变等），单次上限一天
+    if !(secs > 0.0 && secs < 86_400.0) {
+        return;
+    }
+    let mut d = state.data.lock().unwrap();
+    d.listens.push(Listen { ts, id, secs });
+    save(&state.file, &d);
+}
+
+#[tauri::command]
+async fn export_png(app: AppHandle, data: String) -> Result<bool, String> {
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(|e| e.to_string())?;
+    let picked = app
+        .dialog()
+        .file()
+        .set_title("保存听歌报告")
+        .set_file_name("Pulse-report.png")
+        .add_filter("PNG 图片", &["png"])
+        .blocking_save_file();
+    let Some(fp) = picked else { return Ok(false) };
+    let path = fp.into_path().map_err(|e| e.to_string())?;
+    fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+#[tauri::command]
 fn set_tray_tooltip(app: AppHandle, text: String) {
     if let Some(tray) = app.tray_by_id("main") {
         let _ = tray.set_tooltip(Some(text));
@@ -833,6 +870,8 @@ fn main() {
             lyrics_get,
             show_in_folder,
             track_played,
+            listen_add,
+            export_png,
             set_tray_tooltip,
             app_exit,
             update_check,

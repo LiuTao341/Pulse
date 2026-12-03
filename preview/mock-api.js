@@ -79,6 +79,18 @@
       lastSession: { base: tracks.map((t) => t.id), queue: tracks.map((t) => t.id), pos: 5, time: 0 } },
   };
 
+  // 预览用的收听记录：2026 年随机分布在各时段，便于查看年度报告
+  {
+    let seed = 7;
+    const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+    data.listens = [];
+    for (let i = 0; i < 420; i++) {
+      const d = new Date(2026, Math.floor(rnd() * 11), 1 + Math.floor(rnd() * 28), Math.floor(rnd() * 24), Math.floor(rnd() * 60));
+      const t = tracks[Math.floor(rnd() * tracks.length)];
+      data.listens.push({ ts: d.getTime(), id: t.id, secs: 60 + rnd() * 200 });
+    }
+  }
+
   // 与 Electron contextBridge 行为一致：不可配置、不可写的全局属性
   Object.defineProperty(window, 'api', { configurable: false, writable: false, enumerable: true, value: {
     minimize() {}, toggleMax() {}, close() {},
@@ -90,6 +102,6 @@
     patch: async () => true,
     getCover: async (p, size) => fakeCover(tracks.find((t) => t.path === p)?.album || p, Math.min(size || 300, 400)),
     getLyrics: async () => lrc,
-    showInFolder() {}, played() {}, on() {},
+    showInFolder() {}, played() {}, listened(id, secs, ts) { data.listens.push({ ts, id, secs }); }, exportPng: async () => false, on() {},
   } });
 })();
