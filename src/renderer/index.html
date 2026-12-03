@@ -24,6 +24,7 @@
   <header class="topbar" data-tauri-drag-region>
     <div class="subnav" id="subnav"></div>
     <div class="spacer" data-tauri-drag-region></div>
+    <button class="pl-chip" id="btn-report" title="查看年度听歌报告">年度报告</button>
     <div class="scan-ind" id="scan-ind"></div>
     <button class="update-pill" id="update-pill" hidden></button>
     <label class="search"><i data-icon="search"></i><input id="search" placeholder="搜索歌曲、艺术家、专辑" spellcheck="false" /></label>
@@ -47,6 +48,7 @@
         <div class="kicker">正在播放</div>
         <div class="npo-title" id="npo-title">未在播放</div>
         <div class="npo-sub" id="npo-sub"></div>
+        <div class="lrc-bar"><button class="pl-chip" id="lrc-romaji" title="粤语自动标粤拼，日语假名自动标罗马音">注音：开</button></div>
         <div class="lyrics" id="lyrics"><div class="lrc-empty">暂无歌词</div></div>
       </div>
     </div>
@@ -91,6 +93,8 @@
 <div class="modal" id="modal"></div>
 <div class="toast" id="toast"></div>
 
+<script src="vendor/wanakana.min.js"></script>
+<div class="report" id="report" role="dialog" aria-label="年度听歌报告"></div>
 <script src="tauri-api.js"></script>
 <script src="renderer.js"></script>
 </body>

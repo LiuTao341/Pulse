@@ -46,6 +46,8 @@ npm run build      # 打包（exe 在 src-tauri/target/release/）
 - 迷你播放器：380×84 置顶小窗，可在设置中关闭
 - 艺术家归一与合并：自动忽略大小写/全半角/标点/繁简差异，按 MusicBrainz ID 合并；疑似重复提示；右键手动合并、可撤销（不改文件）
 - 系统媒体键 / Windows 媒体浮层（MediaSession）
+- 年度听歌报告：按年统计收听时长、听过的歌和艺术家、连续听歌天数、常听时段；可导出 1080×1350 的 PNG 分享图（只统计 Pulse 内的播放，按真实播放秒数计入，拖动和暂停不计）
+- 歌词注音：粤语歌词（含较多粤语专用字时）自动标粤拼（词典来自 to-jyutping，准确率约 99%）；日语歌词标罗马音（只注假名，汉字用省略号代替，暂无汉字读音数据）；可在歌词面板右上角开关
 - 记忆：音量、循环/随机模式、主题色、上次播放队列和进度、播放次数
 - 无边框窗口 + 自绘标题栏、快捷键
 
@@ -70,3 +72,8 @@ docs/
 ## 数据存放
 
 `%APPDATA%\app.pulse.player\library.json`。首次启动会自动导入 Electron 版的文件夹、黑名单和设置。删除该文件即可重置。
+
+## 第三方库
+
+- [to-jyutping](https://github.com/CanCLID/to-jyutping)（BSD-2-Clause）：粤语粤拼标注，文件位于 `src/renderer/vendor/`
+- [wanakana](https://github.com/WaniKani/WanaKana)（MIT）：假名转罗马音，文件位于 `src/renderer/vendor/`
