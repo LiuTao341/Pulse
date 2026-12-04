@@ -451,9 +451,20 @@ async fn cover_get(app: AppHandle, path: String, size: u32) -> Result<Option<Str
     .map_err(|e| e.to_string())
 }
 
+/// 下载歌词的缓存目录：与数据文件同级的 lyrics/，不写入音乐文件夹
+fn lyrics_cache_dir(data_file: &Path) -> PathBuf {
+    data_file.parent().unwrap_or(Path::new(".")).join("lyrics")
+}
+
 #[tauri::command]
-async fn lyrics_get(path: String) -> Result<Option<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || load_lyrics(&path)).await.map_err(|e| e.to_string())
+async fn lyrics_get(state: tauri::State<'_, AppState>, path: String, id: String) -> Result<Option<String>, String> {
+    let cache = lyrics_cache_dir(&state.file).join(format!("{id}.lrc"));
+    tauri::async_runtime::spawn_blocking(move || {
+        // 歌曲自身的歌词（内嵌或同名 .lrc）优先，其次才是下载的缓存
+        load_lyrics(&path).or_else(|| fs::read(&cache).ok().map(|b| decode_text(&b)))
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -504,6 +515,97 @@ async fn export_png(app: AppHandle, data: String) -> Result<bool, String> {
     let path = fp.into_path().map_err(|e| e.to_string())?;
     fs::write(&path, bytes).map_err(|e| e.to_string())?;
     Ok(true)
+}
+
+// ───────────────────────── 自动下载歌词（LRCLIB） ─────────────────────────
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct LrcHit {
+    instrumental: bool,
+    synced_lyrics: Option<String>,
+    plain_lyrics: Option<String>,
+    duration: f64,
+}
+
+/// 同一首歌优先取逐行时间轴版本，没有就用纯文本
+fn lrc_pick(h: &LrcHit) -> Option<String> {
+    if h.instrumental {
+        return None;
+    }
+    [&h.synced_lyrics, &h.plain_lyrics]
+        .into_iter()
+        .flatten()
+        .find(|s| !s.trim().is_empty())
+        .cloned()
+}
+
+fn lrc_lookup(agent: &ureq::Agent, t: &Track) -> Option<String> {
+    let artist = t.artists.first().cloned().unwrap_or_default();
+    // 先精确匹配（歌名、歌手、专辑、时长）
+    let dur = format!("{}", t.duration.round() as i64);
+    if let Ok(r) = agent
+        .get("https://lrclib.net/api/get")
+        .query("track_name", &t.title)
+        .query("artist_name", &artist)
+        .query("album_name", &t.album)
+        .query("duration", &dur)
+        .call()
+    {
+        if let Some(s) = r.into_json::<LrcHit>().ok().and_then(|h| lrc_pick(&h)) {
+            return Some(s);
+        }
+    }
+    // 精确匹配失败（比如专辑名写法不同）：搜索后取时长相差在 3 秒内的结果
+    let list: Vec<LrcHit> = agent
+        .get("https://lrclib.net/api/search")
+        .query("track_name", &t.title)
+        .query("artist_name", &artist)
+        .call()
+        .ok()?
+        .into_json()
+        .ok()?;
+    list.iter()
+        .filter(|h| t.duration <= 0.0 || (h.duration - t.duration).abs() <= 3.0)
+        .find_map(lrc_pick)
+}
+
+#[tauri::command]
+async fn lyrics_fetch_missing(app: AppHandle, state: tauri::State<'_, AppState>, ids: Vec<String>) -> Result<Value, String> {
+    let tracks: Vec<Track> = {
+        let d = state.data.lock().unwrap();
+        ids.iter().filter_map(|id| d.tracks.iter().find(|t| &t.id == id).cloned()).collect()
+    };
+    let cache_dir = lyrics_cache_dir(&state.file);
+    tauri::async_runtime::spawn_blocking(move || {
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(12))
+            .user_agent("Pulse/0.7.0 (https://github.com/LiuTao341/Pulse)")
+            .build();
+        let total = tracks.len();
+        let (mut found, mut missing, mut skipped, mut failed) = (0usize, 0usize, 0usize, 0usize);
+        for (i, t) in tracks.iter().enumerate() {
+            let cached = cache_dir.join(format!("{}.lrc", t.id));
+            if load_lyrics(&t.path).is_some() || cached.exists() {
+                skipped += 1; // 已有内嵌歌词、同名 .lrc 或之前下载过
+            } else if let Some(text) = lrc_lookup(&agent, t) {
+                match fs::create_dir_all(&cache_dir).and_then(|_| fs::write(&cached, text)) {
+                    Ok(_) => found += 1,
+                    Err(_) => failed += 1,
+                }
+            } else {
+                missing += 1;
+            }
+            let _ = app.emit(
+                "lyrics-progress",
+                json!({ "done": i + 1, "total": total, "found": found, "missing": missing, "skipped": skipped, "failed": failed }),
+            );
+            // 礼貌限速，避免请求过快
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        Ok(json!({ "total": total, "found": found, "missing": missing, "skipped": skipped, "failed": failed }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -871,6 +973,7 @@ fn main() {
             show_in_folder,
             track_played,
             listen_add,
+            lyrics_fetch_missing,
             export_png,
             set_tray_tooltip,
             app_exit,
