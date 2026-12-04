@@ -539,11 +539,16 @@ fn lrc_pick(h: &LrcHit) -> Option<String> {
         .cloned()
 }
 
-fn lrc_lookup(agent: &ureq::Agent, t: &Track) -> Option<String> {
+/// 查找歌词。Ok(None)：网站正常但没有匹配；Err：网络或服务错误（需要告诉用户）
+fn lrc_lookup(agent: &ureq::Agent, t: &Track) -> Result<Option<String>, String> {
     let artist = t.artists.first().cloned().unwrap_or_default();
+    let net = |e: ureq::Error| match e {
+        ureq::Error::Status(code, _) => format!("服务器返回 {code}"),
+        other => format!("网络错误：{other}"),
+    };
     // 先精确匹配（歌名、歌手、专辑、时长）
     let dur = format!("{}", t.duration.round() as i64);
-    if let Ok(r) = agent
+    match agent
         .get("https://lrclib.net/api/get")
         .query("track_name", &t.title)
         .query("artist_name", &artist)
@@ -551,22 +556,60 @@ fn lrc_lookup(agent: &ureq::Agent, t: &Track) -> Option<String> {
         .query("duration", &dur)
         .call()
     {
-        if let Some(s) = r.into_json::<LrcHit>().ok().and_then(|h| lrc_pick(&h)) {
-            return Some(s);
+        Ok(r) => {
+            if let Some(s) = r.into_json::<LrcHit>().ok().and_then(|h| lrc_pick(&h)) {
+                return Ok(Some(s));
+            }
         }
+        Err(ureq::Error::Status(404, _)) => {} // 精确匹配没有结果，继续搜索
+        Err(e) => return Err(net(e)),
     }
-    // 精确匹配失败（比如专辑名写法不同）：搜索后取时长相差在 3 秒内的结果
+    // 精确匹配失败（专辑名写法不同、来源不明的文件）：搜索后取时长相差在 3 秒内的结果
     let list: Vec<LrcHit> = agent
         .get("https://lrclib.net/api/search")
         .query("track_name", &t.title)
         .query("artist_name", &artist)
         .call()
-        .ok()?
+        .map_err(net)?
         .into_json()
-        .ok()?;
-    list.iter()
+        .map_err(|e| format!("解析失败：{e}"))?;
+    Ok(list
+        .iter()
         .filter(|h| t.duration <= 0.0 || (h.duration - t.duration).abs() <= 3.0)
-        .find_map(lrc_pick)
+        .find_map(lrc_pick))
+}
+
+fn lrc_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(12))
+        .user_agent("Pulse/0.8.0 (https://github.com/LiuTao341/Pulse)")
+        .build()
+}
+
+/// 单首歌的歌词查找（播放时自动调用）
+#[tauri::command]
+async fn lyrics_fetch_one(state: tauri::State<'_, AppState>, id: String) -> Result<Value, String> {
+    let (t, cache) = {
+        let d = state.data.lock().unwrap();
+        let t = d.tracks.iter().find(|t| t.id == id).cloned().ok_or("歌曲不存在")?;
+        (t, lyrics_cache_dir(&state.file).join(format!("{id}.lrc")))
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        if load_lyrics(&t.path).is_some() || cache.exists() {
+            return Ok(json!({ "status": "have" }));
+        }
+        match lrc_lookup(&lrc_agent(), &t) {
+            Ok(Some(text)) => {
+                if let Some(dir) = cache.parent() { fs::create_dir_all(dir).map_err(|e| e.to_string())?; }
+                fs::write(&cache, text).map_err(|e| e.to_string())?;
+                Ok(json!({ "status": "found" }))
+            }
+            Ok(None) => Ok(json!({ "status": "missing" })),
+            Err(msg) => Ok(json!({ "status": "error", "msg": msg })),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -577,23 +620,23 @@ async fn lyrics_fetch_missing(app: AppHandle, state: tauri::State<'_, AppState>,
     };
     let cache_dir = lyrics_cache_dir(&state.file);
     tauri::async_runtime::spawn_blocking(move || {
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(12))
-            .user_agent("Pulse/0.8.0 (https://github.com/LiuTao341/Pulse)")
-            .build();
+        let agent = lrc_agent();
         let total = tracks.len();
         let (mut found, mut missing, mut skipped, mut failed) = (0usize, 0usize, 0usize, 0usize);
+        let mut last_err = String::new();
         for (i, t) in tracks.iter().enumerate() {
             let cached = cache_dir.join(format!("{}.lrc", t.id));
             if load_lyrics(&t.path).is_some() || cached.exists() {
                 skipped += 1; // 已有内嵌歌词、同名 .lrc 或之前下载过
-            } else if let Some(text) = lrc_lookup(&agent, t) {
-                match fs::create_dir_all(&cache_dir).and_then(|_| fs::write(&cached, text)) {
-                    Ok(_) => found += 1,
-                    Err(_) => failed += 1,
-                }
             } else {
-                missing += 1;
+                match lrc_lookup(&agent, t) {
+                    Ok(Some(text)) => match fs::create_dir_all(&cache_dir).and_then(|_| fs::write(&cached, text)) {
+                        Ok(_) => found += 1,
+                        Err(e) => { failed += 1; last_err = e.to_string(); }
+                    },
+                    Ok(None) => missing += 1,
+                    Err(msg) => { failed += 1; last_err = msg; }
+                }
             }
             let _ = app.emit(
                 "lyrics-progress",
@@ -602,7 +645,7 @@ async fn lyrics_fetch_missing(app: AppHandle, state: tauri::State<'_, AppState>,
             // 礼貌限速，避免请求过快
             std::thread::sleep(Duration::from_millis(250));
         }
-        Ok(json!({ "total": total, "found": found, "missing": missing, "skipped": skipped, "failed": failed }))
+        Ok(json!({ "total": total, "found": found, "missing": missing, "skipped": skipped, "failed": failed, "lastError": last_err }))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -974,6 +1017,7 @@ fn main() {
             track_played,
             listen_add,
             lyrics_fetch_missing,
+            lyrics_fetch_one,
             export_png,
             set_tray_tooltip,
             app_exit,
