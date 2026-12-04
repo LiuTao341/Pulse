@@ -708,7 +708,7 @@ fn lrc_lookup(agent: &ureq::Agent, t: &Track) -> Result<Option<String>, String> 
 fn lrc_agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(12))
-        .user_agent("Pulse/0.8.0 (https://github.com/LiuTao341/Pulse)")
+        .user_agent("Pulse/0.9.0 (https://github.com/LiuTao341/Pulse)")
         .build()
 }
 
