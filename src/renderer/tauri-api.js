@@ -46,6 +46,7 @@
       listened: (id, secs, ts) => invoke('listen_add', { id, secs, ts }),
       exportPng: (data) => invoke('export_png', { data }),
       fetchMissingLyrics: (ids) => invoke('lyrics_fetch_missing', { ids }),
+      fetchLyricsOne: (id) => invoke('lyrics_fetch_one', { id }),
       setTrayTooltip: (text) => invoke('set_tray_tooltip', { text }),
       version: () => T.app.getVersion(),
       updateCheck: () => invoke('update_check'),

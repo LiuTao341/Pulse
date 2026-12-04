@@ -620,6 +620,7 @@ function viewSettings() {
       <label class="opt"><input type="checkbox" id="opt-mini"${S.settings.miniEnabled !== false ? ' checked' : ''}>启用迷你播放器（播放栏按钮和托盘菜单）</label>
       <label class="opt"><input type="checkbox" id="opt-tray"${S.settings.closeToTray !== false ? ' checked' : ''}>关闭窗口时最小化到系统托盘（右键托盘图标可退出）</label>
       <label class="opt"><input type="checkbox" id="opt-restore"${S.settings.restoreSession !== false ? ' checked' : ''}>启动时恢复上次的播放队列和进度</label>
+      <label class="opt"><input type="checkbox" id="opt-autolyrics"${S.settings.autoLyrics !== false ? ' checked' : ''}>播放时自动查找没有歌词的歌曲（依次尝试 LRCLIB、网易云、酷狗，需要联网）</label>
       <label class="opt"><input type="checkbox" id="opt-automix"${S.settings.automix ? ' checked' : ''}>自动混音：按节拍对齐接歌（首次播放时分析节拍，节拍不可靠或速度差太大的歌曲自动退回普通淡入淡出）</label>
       <h3>快捷键</h3><table class="kbd">
         <tr><td><kbd>Space</kbd></td><td>播放 / 暂停</td></tr>
@@ -670,6 +671,7 @@ function viewSettings() {
     v.querySelectorAll('.sw').forEach((b) => (b.onclick = () => { setAccent(b.dataset.c); persist.settings(); viewSettings(); }));
   } else if (tab === 'playback') {
     $('#opt-restore').onchange = (e) => { S.settings.restoreSession = e.target.checked; persist.settings(); };
+    $('#opt-autolyrics').onchange = (e) => { S.settings.autoLyrics = e.target.checked; persist.settings(); };
     $('#opt-automix').onchange = (e) => {
       S.settings.automix = e.target.checked; persist.settings();
       if (e.target.checked && P.current) { queueBeat(P.current); const i = upcomingIndex(); if (i >= 0) queueBeat(S.byId.get(P.queue[i])); }
@@ -1402,14 +1404,29 @@ function parseLrc(text) {
   return out.sort((a, b) => a.t - b.t);
 }
 let LYR_TEXT = [];
+const LYR_TRIED = new Set();          // 本次会话已经自动查找过的歌曲（失败的会在下次播放时重试）
 async function loadLyrics(t) {
   LRC = [];
   lrcIdx = -1;
   LYR_TEXT = [];
   const box = $('#lyrics');
-  box.innerHTML = '<div class="lrc-empty">暂无歌词（将同名 .lrc 文件放在歌曲旁即可显示）</div>';
-  const txt = await api.getLyrics(t.path, t.id).catch(() => null);
-  if (P.current !== t || !txt) return;
+  box.innerHTML = '<div class="lrc-empty">正在读取歌词…</div>';
+  let txt = await api.getLyrics(t.path, t.id).catch(() => null);
+  if (P.current !== t) return;
+  if (!txt && S.settings.autoLyrics !== false && !LYR_TRIED.has(t.id)) {
+    LYR_TRIED.add(t.id);
+    box.innerHTML = '<div class="lrc-empty">正在查找歌词…</div>';
+    const r = await api.fetchLyricsOne(t.id).catch((e) => ({ status: 'error', msg: String(e) }));
+    if (P.current !== t) return;
+    if (r.status === 'found') txt = await api.getLyrics(t.path, t.id).catch(() => null);
+    else if (r.status === 'missing') { box.innerHTML = '<div class="lrc-empty">LRCLIB 上没有收录这首歌的歌词</div>'; return; }
+    else if (r.status === 'error') {
+      LYR_TRIED.delete(t.id); // 网络问题，下次播放再试
+      box.innerHTML = `<div class="lrc-empty">歌词查找失败：${esc(r.msg)}</div>`;
+      return;
+    }
+  }
+  if (!txt) { box.innerHTML = '<div class="lrc-empty">暂无歌词（将同名 .lrc 文件放在歌曲旁即可显示）</div>'; return; }
   LRC = parseLrc(txt);
   LYR_TEXT = LRC.length ? LRC.map((l) => l.txt) : txt.split(/\r?\n/);
   await renderLyrics(t);
@@ -1645,7 +1662,7 @@ async function fetchLyricsMissing() {
   $('#lyr-status').textContent = '准备中…';
   try {
     const r = await api.fetchMissingLyrics(ids);
-    const msg = `完成：新增 ${r.found} 首，未找到 ${r.missing} 首，已有 ${r.skipped} 首${r.failed ? `，写入失败 ${r.failed} 首` : ''}`;
+    const msg = `完成：新增 ${r.found} 首，未找到 ${r.missing} 首，已有 ${r.skipped} 首${r.failed ? `，查找/写入失败 ${r.failed} 首（${r.lastError || ''}）` : ''}`;
     if ($('#lyr-status')) $('#lyr-status').textContent = msg;
     toast('歌词下载完成');
   } catch (e) {

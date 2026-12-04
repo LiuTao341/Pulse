@@ -78,6 +78,7 @@ docs/
 ## 第三方库与数据来源
 
 - [LRCLIB](https://lrclib.net)：自动下载歌词的数据来源（需要联网）
+- 网易云音乐、酷狗音乐：歌词查找的备选来源（非官方接口，仅供个人使用，可能随时失效）
 
 - [to-jyutping](https://github.com/CanCLID/to-jyutping)（BSD-2-Clause）：粤语粤拼标注，文件位于 `src/renderer/vendor/`
 - [wanakana](https://github.com/WaniKani/WanaKana)（MIT）：假名转罗马音，文件位于 `src/renderer/vendor/`
