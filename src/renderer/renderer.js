@@ -1556,6 +1556,8 @@ async function fetchLyricsMissing() {
     if ($('#lyr-status')) $('#lyr-status').textContent = '出错：' + e;
   } finally {
     btn.disabled = false;
+    // 下载完成后刷新当前正在播放歌曲的歌词，不必切歌才能看到
+    if (P.current) loadLyrics(P.current);
   }
 }
 api.on('lyrics:progress', (p) => {
