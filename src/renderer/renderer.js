@@ -620,6 +620,7 @@ function viewSettings() {
       <label class="opt"><input type="checkbox" id="opt-mini"${S.settings.miniEnabled !== false ? ' checked' : ''}>启用迷你播放器（播放栏按钮和托盘菜单）</label>
       <label class="opt"><input type="checkbox" id="opt-tray"${S.settings.closeToTray !== false ? ' checked' : ''}>关闭窗口时最小化到系统托盘（右键托盘图标可退出）</label>
       <label class="opt"><input type="checkbox" id="opt-restore"${S.settings.restoreSession !== false ? ' checked' : ''}>启动时恢复上次的播放队列和进度</label>
+      <label class="opt"><input type="checkbox" id="opt-automix"${S.settings.automix ? ' checked' : ''}>自动混音：按节拍对齐接歌（首次播放时分析节拍，节拍不可靠或速度差太大的歌曲自动退回普通淡入淡出）</label>
       <h3>快捷键</h3><table class="kbd">
         <tr><td><kbd>Space</kbd></td><td>播放 / 暂停</td></tr>
         <tr><td><kbd>Ctrl</kbd> + <kbd>→</kbd> / <kbd>←</kbd></td><td>下一首 / 上一首</td></tr>
@@ -669,6 +670,10 @@ function viewSettings() {
     v.querySelectorAll('.sw').forEach((b) => (b.onclick = () => { setAccent(b.dataset.c); persist.settings(); viewSettings(); }));
   } else if (tab === 'playback') {
     $('#opt-restore').onchange = (e) => { S.settings.restoreSession = e.target.checked; persist.settings(); };
+    $('#opt-automix').onchange = (e) => {
+      S.settings.automix = e.target.checked; persist.settings();
+      if (e.target.checked && P.current) { queueBeat(P.current); const i = upcomingIndex(); if (i >= 0) queueBeat(S.byId.get(P.queue[i])); }
+    };
     $('#opt-tray').onchange = (e) => { S.settings.closeToTray = e.target.checked; S.settings.closeHintShown = true; persist.settings(); };
     $('#opt-mini').onchange = (e) => { S.settings.miniEnabled = e.target.checked; applyMiniSetting(); persist.settings(); };
     $('#soft-on').onchange = (e) => { setSoft({ on: e.target.checked }); viewSettings(); };
@@ -876,6 +881,8 @@ function stopDeck(d) {
 }
 /** 立即结束正在进行的过渡（暂停、跳转、手动切歌时调用） */
 function finishTransition() {
+  AUTO = null;
+  decks.forEach((d) => { clearInterval(d._rateT); d.playbackRate = 1; });
   const o = otherDeck();
   if (transitioning || !o.paused) { stopDeck(o); o._id = null; }
   clearInterval(audio._ramp);
@@ -914,17 +921,26 @@ function setCurrent(i, t, counted) {
   P.current = t;
   if (counted) { api.played(t.id); t.playCount = (t.playCount || 0) + 1; }
   startListen(t.id);
+  if (S.settings.automix) { queueBeat(t); const ni = upcomingIndex(); if (ni >= 0) queueBeat(S.byId.get(P.queue[ni])); }
   updateNowPlaying(t);
   updatePlayState();
   renderQueue();
 }
 /** 自动过渡到第 i 首（由结尾监视器触发） */
-function transitionTo(i, fadeMs) {
+function transitionTo(i, fadeMs, plan = null) {
   const t = S.byId.get(P.queue[i]);
   if (!t) return;
   transitioning = true;
   const old = audio, nx = otherDeck();
+  if (plan && nx._id !== t.id) plan = null;           // 自动混音只用于已预加载好的歌曲
   if (nx._id !== t.id) { nx._id = t.id; nx.src = srcOf(t); } else if (nx.currentTime) nx.currentTime = 0;
+  if (plan && nx.readyState >= 2) {
+    // 节拍对齐：内歌从第一拍开始，并以小幅变速匹配外歌速度（保持音调）
+    nx.currentTime = plan.inStart;
+    if (Math.abs(nx.currentTime - plan.inStart) > 0.05) { plan = null; nx.playbackRate = 1; }  // 定位失败就不对齐
+    else { nx.preservesPitch = true; nx.playbackRate = plan.inRate; }
+  } else { plan = null; nx.playbackRate = 1; }
+  AUTO = null;
   nx._rgDb = t.replayGain ?? null;
   nx.loop = P.repeat === 'one';
   nx._fade = fadeMs > 0 ? 0 : 1;
@@ -938,10 +954,77 @@ function transitionTo(i, fadeMs) {
     stopDeck(old);
     old._id = null;
     transitioning = false;
+    if (plan) glideRate(nx, 1, 3000);                 // 混音结束后，速度慢慢回到原速
     preloadNext();
   };
   if (fadeMs > 0) { ramp(nx, 1, fadeMs); ramp(old, 0, fadeMs, fin); }
   else setTimeout(fin, 400);           // 无缝：旧曲剩下的几十毫秒自然播完
+}
+// ═════════════════════════ 自动混音（节拍分析与对齐） ═════════════════════════
+// 节拍结果缓存在 localStorage（每首歌一条，几十字节）；分析在后台逐首进行
+let AUTO = null;                     // {key, plan}：当前这对歌曲的换歌方案
+const BEAT_PENDING = new Set();
+let BEAT_BUSY = false;
+const beatOf = (t) => {
+  try { const s = localStorage.getItem('pulse.beat.' + t.id); return s ? JSON.parse(s) : null; } catch (e) { return null; }
+};
+function queueBeat(t) {
+  if (!t || beatOf(t) || BEAT_PENDING.has(t.id)) return;
+  BEAT_PENDING.add(t.id);
+  runBeatQueue();
+}
+async function runBeatQueue() {
+  if (BEAT_BUSY) return;
+  BEAT_BUSY = true;
+  while (BEAT_PENDING.size) {
+    const id = BEAT_PENDING.values().next().value;
+    BEAT_PENDING.delete(id);
+    const t = S.byId.get(id);
+    if (!t || beatOf(t)) continue;
+    let r;
+    try { r = await analyzeTrack(t); } catch (e) { r = { bpm: 0, phase: 0, conf: 0, err: 1 }; }
+    try { localStorage.setItem('pulse.beat.' + id, JSON.stringify(r)); } catch (e) { /* 存储满了就不缓存 */ }
+  }
+  BEAT_BUSY = false;
+}
+/** 解码整首歌并分析节拍（单声道，约 1–2 秒） */
+async function analyzeTrack(t) {
+  const buf = await (await fetch(srcOf(t))).arrayBuffer();
+  const AC = window.AudioContext || window.webkitAudioContext;
+  const ctx = new AC();
+  let pcm;
+  try { pcm = await ctx.decodeAudioData(buf); } finally { ctx.close(); }
+  const L = pcm.getChannelData(0), Rc = pcm.numberOfChannels > 1 ? pcm.getChannelData(1) : null;
+  const mono = new Float32Array(L.length);
+  for (let i = 0; i < L.length; i++) mono[i] = Rc ? (L[i] + Rc[i]) / 2 : L[i];
+  return Beats.analyzePcm(mono, pcm.sampleRate);
+}
+/** 外歌接近结尾时计算一次换歌方案（同一对歌曲只算一次） */
+function autoPlanFor(d) {
+  const i = upcomingIndex();
+  if (i < 0 || P.repeat === 'one') return null;
+  const nt = S.byId.get(P.queue[i]);
+  if (!nt) return null;
+  const key = P.current.id + '>' + nt.id;
+  if (AUTO && AUTO.key === key) return AUTO.plan;
+  const out = beatOf(P.current), inc = beatOf(nt);
+  if (!out || !inc) return null;                      // 分析还没完成，走普通淡入淡出
+  const rate = audio.playbackRate || 1;
+  const fade = crossfadeSec() > 0 ? crossfadeSec() : (8 * 60) / (out.bpm * rate || 120);  // 默认 8 拍
+  if (d - audio.currentTime > fade * rate + 8) return null;  // 还没到结尾附近，先不算
+  const plan = Beats.automixPlan(out, inc, audio.currentTime, rate, d, fade);
+  AUTO = { key, plan };
+  return plan;
+}
+/** 慢慢把播放速率调回 to（自动混音之后，避免速度突变） */
+function glideRate(d, to, ms) {
+  clearInterval(d._rateT);
+  const from = d.playbackRate, t0 = performance.now();
+  d._rateT = setInterval(() => {
+    const k = Math.min(1, (performance.now() - t0) / ms);
+    d.playbackRate = from + (to - from) * k;
+    if (k >= 1) clearInterval(d._rateT);
+  }, 50);
 }
 // 结尾监视器：快结束时提前启动下一首
 setInterval(() => {
@@ -949,6 +1032,17 @@ setInterval(() => {
   const d = audio.duration;
   if (!isFinite(d) || d <= 1) return;
   const left = d - audio.currentTime;
+  if (S.settings.automix) {
+    const plan = autoPlanFor(d);
+    if (plan) {
+      // 节拍对齐的换歌点：到点才启动下一首，不用渐变的长度决定时机
+      if (audio.currentTime >= plan.at - 0.01) {
+        const i = upcomingIndex();
+        if (i >= 0) transitionTo(i, plan.fadeSec * 1000, plan);
+      }
+      return;
+    }
+  }
   const X = crossfadeSec();
   const lead = X > 0 ? Math.min(X, d / 3) : 0.05;
   if (left > lead) return;
@@ -984,6 +1078,8 @@ function loadAt(i, { autoplay = true, time = 0 } = {}) {
   if (!t) return;
   const cur = audio, o = otherDeck();
   clearInterval(cur._ramp); clearInterval(o._ramp);
+  decks.forEach((d) => { clearInterval(d._rateT); d.playbackRate = 1; });
+  AUTO = null;
   transitioning = false;
   let d;
   if (o._id === t.id && o.readyState >= 2) {   // 已经预加载好了，直接用

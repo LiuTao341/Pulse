@@ -579,7 +579,7 @@ async fn lyrics_fetch_missing(app: AppHandle, state: tauri::State<'_, AppState>,
     tauri::async_runtime::spawn_blocking(move || {
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(12))
-            .user_agent("Pulse/0.7.0 (https://github.com/LiuTao341/Pulse)")
+            .user_agent("Pulse/0.8.0 (https://github.com/LiuTao341/Pulse)")
             .build();
         let total = tracks.len();
         let (mut found, mut missing, mut skipped, mut failed) = (0usize, 0usize, 0usize, 0usize);
