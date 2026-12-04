@@ -620,7 +620,7 @@ function viewSettings() {
       <label class="opt"><input type="checkbox" id="opt-mini"${S.settings.miniEnabled !== false ? ' checked' : ''}>启用迷你播放器（播放栏按钮和托盘菜单）</label>
       <label class="opt"><input type="checkbox" id="opt-tray"${S.settings.closeToTray !== false ? ' checked' : ''}>关闭窗口时最小化到系统托盘（右键托盘图标可退出）</label>
       <label class="opt"><input type="checkbox" id="opt-restore"${S.settings.restoreSession !== false ? ' checked' : ''}>启动时恢复上次的播放队列和进度</label>
-      <label class="opt"><input type="checkbox" id="opt-autolyrics"${S.settings.autoLyrics !== false ? ' checked' : ''}>播放时自动查找没有歌词的歌曲（来源 LRCLIB，需要联网）</label>
+      <label class="opt"><input type="checkbox" id="opt-autolyrics"${S.settings.autoLyrics !== false ? ' checked' : ''}>播放时自动查找没有歌词的歌曲（依次尝试 LRCLIB、网易云、酷狗，需要联网）</label>
       <label class="opt"><input type="checkbox" id="opt-automix"${S.settings.automix ? ' checked' : ''}>自动混音：按节拍对齐接歌（首次播放时分析节拍，节拍不可靠或速度差太大的歌曲自动退回普通淡入淡出）</label>
       <h3>快捷键</h3><table class="kbd">
         <tr><td><kbd>Space</kbd></td><td>播放 / 暂停</td></tr>

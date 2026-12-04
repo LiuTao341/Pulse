@@ -539,8 +539,8 @@ fn lrc_pick(h: &LrcHit) -> Option<String> {
         .cloned()
 }
 
-/// 查找歌词。Ok(None)：网站正常但没有匹配；Err：网络或服务错误（需要告诉用户）
-fn lrc_lookup(agent: &ureq::Agent, t: &Track) -> Result<Option<String>, String> {
+/// LRCLIB 查找。Ok(None)：网站正常但没有匹配；Err：网络或服务错误
+fn lrclib_lookup(agent: &ureq::Agent, t: &Track) -> Result<Option<String>, String> {
     let artist = t.artists.first().cloned().unwrap_or_default();
     let net = |e: ureq::Error| match e {
         ureq::Error::Status(code, _) => format!("服务器返回 {code}"),
@@ -577,6 +577,132 @@ fn lrc_lookup(agent: &ureq::Agent, t: &Track) -> Result<Option<String>, String> 
         .iter()
         .filter(|h| t.duration <= 0.0 || (h.duration - t.duration).abs() <= 3.0)
         .find_map(lrc_pick))
+}
+
+fn net_err(e: ureq::Error) -> String {
+    match e {
+        ureq::Error::Status(code, _) => format!("服务器返回 {code}"),
+        other => format!("网络错误：{other}"),
+    }
+}
+
+/// 歌名比较：忽略大小写与首尾空白
+fn same_title(a: &str, b: &str) -> bool {
+    a.trim().eq_ignore_ascii_case(b.trim())
+}
+
+/// 网易云音乐（非官方接口，未经实测验证）
+fn netease_lookup(agent: &ureq::Agent, t: &Track) -> Result<Option<String>, String> {
+    let artist = t.artists.first().cloned().unwrap_or_default();
+    let kw = format!("{} {}", t.title, artist);
+    let r: Value = agent
+        .get("https://music.163.com/api/search/get/web")
+        .set("Referer", "https://music.163.com")
+        .query("s", kw.trim())
+        .query("type", "1")
+        .query("limit", "5")
+        .call()
+        .map_err(net_err)?
+        .into_json()
+        .map_err(|e| format!("解析失败：{e}"))?;
+    let songs = r["result"]["songs"].as_array().cloned().unwrap_or_default();
+    let hit = songs.iter().find(|s| {
+        let d = s["duration"].as_f64().unwrap_or(0.0) / 1000.0;
+        s["name"].as_str().map(|n| same_title(n, &t.title)).unwrap_or(false)
+            && (t.duration <= 0.0 || d == 0.0 || (d - t.duration).abs() <= 3.0)
+    });
+    let Some(song) = hit else { return Ok(None) };
+    let id = song["id"].as_i64().ok_or("返回数据缺少歌曲 id")?;
+    let l: Value = agent
+        .get("https://music.163.com/api/song/lyric")
+        .set("Referer", "https://music.163.com")
+        .query("id", &id.to_string())
+        .query("lv", "1")
+        .query("kv", "1")
+        .query("tv", "-1")
+        .call()
+        .map_err(net_err)?
+        .into_json()
+        .map_err(|e| format!("解析失败：{e}"))?;
+    Ok(l["lrc"]["lyric"].as_str().filter(|x| !x.trim().is_empty()).map(|x| x.to_string()))
+}
+
+/// 酷狗音乐（非官方接口，未经实测验证）
+fn kugou_lookup(agent: &ureq::Agent, t: &Track) -> Result<Option<String>, String> {
+    let artist = t.artists.first().cloned().unwrap_or_default();
+    let kw = format!("{} - {}", artist, t.title);
+    let r: Value = agent
+        .get("https://songsearch.kugou.com/song_search_v2")
+        .query("keyword", kw.trim())
+        .query("page", "1")
+        .query("pagesize", "5")
+        .call()
+        .map_err(net_err)?
+        .into_json()
+        .map_err(|e| format!("解析失败：{e}"))?;
+    let lists = r["data"]["lists"].as_array().cloned().unwrap_or_default();
+    let strip = |x: &str| x.replace("<em>", "").replace("</em>", "");
+    let hit = lists.iter().find(|s| {
+        let d = s["Duration"].as_f64().unwrap_or(0.0);
+        s["SongName"].as_str().map(|n| same_title(&strip(n), &t.title)).unwrap_or(false)
+            && (t.duration <= 0.0 || d == 0.0 || (d - t.duration).abs() <= 3.0)
+    });
+    let Some(song) = hit else { return Ok(None) };
+    let hash = song["FileHash"].as_str().ok_or("返回数据缺少 FileHash")?;
+    let ms = (song["Duration"].as_f64().unwrap_or(0.0) * 1000.0) as i64;
+    let c: Value = agent
+        .get("https://krcsearch.kugou.com/search")
+        .query("ver", "1")
+        .query("man", "yes")
+        .query("client", "mobi")
+        .query("keyword", kw.trim())
+        .query("duration", &ms.to_string())
+        .query("hash", hash)
+        .call()
+        .map_err(net_err)?
+        .into_json()
+        .map_err(|e| format!("解析失败：{e}"))?;
+    let cand = &c["candidates"][0];
+    let id = match &cand["id"] {
+        Value::String(x) => x.clone(),
+        Value::Number(x) => x.to_string(),
+        _ => return Ok(None),
+    };
+    let Some(key) = cand["accesskey"].as_str() else { return Ok(None) };
+    let d: Value = agent
+        .get("https://lyrics.kugou.com/download")
+        .query("ver", "1")
+        .query("client", "pc")
+        .query("id", &id)
+        .query("accesskey", key)
+        .query("fmt", "lrc")
+        .query("charset", "utf8")
+        .call()
+        .map_err(net_err)?
+        .into_json()
+        .map_err(|e| format!("解析失败：{e}"))?;
+    let Some(b64) = d["content"].as_str() else { return Ok(None) };
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| e.to_string())?;
+    let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
+    Ok(if text.trim().is_empty() { None } else { Some(text) })
+}
+
+/// 依次尝试各个歌词来源：任何一个找到就返回；都没有且有来源出错时返回错误（列出每个来源的原因）
+fn lrc_lookup(agent: &ureq::Agent, t: &Track) -> Result<Option<String>, String> {
+    let providers: [(&str, fn(&ureq::Agent, &Track) -> Result<Option<String>, String>); 3] = [
+        ("LRCLIB", lrclib_lookup),
+        ("网易云", netease_lookup),
+        ("酷狗", kugou_lookup),
+    ];
+    let mut errs = Vec::new();
+    for (name, f) in providers {
+        match f(agent, t) {
+            Ok(Some(s)) => return Ok(Some(s)),
+            Ok(None) => {}
+            Err(e) => errs.push(format!("{name}：{e}")),
+        }
+    }
+    if errs.is_empty() { Ok(None) } else { Err(errs.join("；")) }
 }
 
 fn lrc_agent() -> ureq::Agent {
